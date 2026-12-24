@@ -295,6 +295,7 @@ final class EvIcons {
         if (low.contains("play")) return "ev_icon_gamepad";
         if (low.contains("queue")) return "ev_icon_queue";
         if (low.contains("setting")) return "ev_icon_gear";
+        if (low.contains("custom")) return "ev_icon_gear";
         return "ev_icon_grid";
     }
 
