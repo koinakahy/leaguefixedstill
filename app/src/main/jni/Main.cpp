@@ -31,6 +31,17 @@ static std::mutex g_CoreMutex;
 static CrmCoreCallbacks g_Core{};
 static bool g_CoreLoaded = false;
 
+// 1 = cheaper lines/shapes (no anti-aliasing, fewer circle segments). Set to 0 for smooth edges.
+#ifndef MOD_FAST_LINES
+#define MOD_FAST_LINES 1
+#endif
+
+// Foreground draw list of the frame that is being built (avoids a lookup for every single line the core draws)
+static ImDrawList* g_FgDraw = nullptr;
+static inline ImDrawList* FgDraw() {
+    return g_FgDraw ? g_FgDraw : ImGui::GetForegroundDrawList();
+}
+
 static double HostGetTime() {
     return ImGui::GetTime();
 }
@@ -41,33 +52,33 @@ static int HostWantCaptureMouse() {
     return (ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse) ? 1 : 0;
 }
 static void HostAddLine(float x1, float y1, float x2, float y2, uint32_t col, float thickness) {
-    if (ImDrawList* draw = ImGui::GetForegroundDrawList()) {
+    if (ImDrawList* draw = FgDraw()) {
         draw->AddLine(ImVec2(x1, y1), ImVec2(x2, y2), col, thickness);
     }
 }
 static void HostAddCircle(float cx, float cy, float radius, uint32_t col, int segments, float thickness) {
-    if (ImDrawList* draw = ImGui::GetForegroundDrawList()) {
+    if (ImDrawList* draw = FgDraw()) {
         draw->AddCircle(ImVec2(cx, cy), radius, col, segments, thickness);
     }
 }
 static void HostAddCircleFilled(float cx, float cy, float radius, uint32_t col, int segments) {
-    if (ImDrawList* draw = ImGui::GetForegroundDrawList()) {
+    if (ImDrawList* draw = FgDraw()) {
         draw->AddCircleFilled(ImVec2(cx, cy), radius, col, segments);
     }
 }
 static void HostAddRectFilled(float x1, float y1, float x2, float y2, uint32_t col, float rounding) {
-    if (ImDrawList* draw = ImGui::GetForegroundDrawList()) {
+    if (ImDrawList* draw = FgDraw()) {
         draw->AddRectFilled(ImVec2(x1, y1), ImVec2(x2, y2), col, rounding);
     }
 }
 static void HostAddRect(float x1, float y1, float x2, float y2, uint32_t col, float rounding, float thickness) {
-    if (ImDrawList* draw = ImGui::GetForegroundDrawList()) {
+    if (ImDrawList* draw = FgDraw()) {
         draw->AddRect(ImVec2(x1, y1), ImVec2(x2, y2), col, rounding, 0, thickness);
     }
 }
 static void HostAddText(float x, float y, uint32_t col, const char* text) {
     if (!text) return;
-    if (ImDrawList* draw = ImGui::GetForegroundDrawList()) {
+    if (ImDrawList* draw = FgDraw()) {
         draw->AddText(ImVec2(x, y), col, text);
     }
 }
@@ -452,6 +463,14 @@ static void InitImGui() {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     ImGui::StyleColorsDark();
+#if MOD_FAST_LINES
+    {
+        ImGuiStyle& st = ImGui::GetStyle();
+        st.AntiAliasedLines = false;
+        st.AntiAliasedFill = false;
+        st.CircleTessellationMaxError = 0.8f;
+    }
+#endif
     ImGui_ImplOpenGL3_Init("#version 300 es");
     ImGui_ImplAndroid_Init(nullptr);
     g_ImGuiInitialized = true;
@@ -473,12 +492,18 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
                 ImGui_ImplAndroid_NewFrame(g_ScreenWidth, g_ScreenHeight);
                 ImGui::NewFrame();
 
+                g_FgDraw = ImGui::GetForegroundDrawList();
                 if (g_CoreLoaded && g_Core.initialized && g_Core.onFrame) {
                     g_Core.onFrame((float)g_ScreenWidth, (float)g_ScreenHeight);
                 }
+                g_FgDraw = nullptr;
 
                 ImGui::Render();
-                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+                // Nothing drawn this frame -> skip the OpenGL state backup/restore completely
+                ImDrawData* drawData = ImGui::GetDrawData();
+                if (drawData && drawData->TotalVtxCount > 0) {
+                    ImGui_ImplOpenGL3_RenderDrawData(drawData);
+                }
             }
         }
     }
