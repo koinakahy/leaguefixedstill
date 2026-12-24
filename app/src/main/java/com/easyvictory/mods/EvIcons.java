@@ -1084,6 +1084,8 @@ final class EvIcons {
                 || featName.contains("Table Scale Zoom") || featName.contains("Table Width Stretch")) {
             formatted = String.valueOf(value);
             suffix = "%";
+        } else if (featName.contains("Line Thickness")) {
+            formatted = String.valueOf(value);
         } else if (featName.contains("Goti Circle Size")) {
             formatted = String.valueOf(value);
             suffix = " px";

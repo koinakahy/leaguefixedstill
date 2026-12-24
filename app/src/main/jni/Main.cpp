@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 #include "Includes/Logger.h"
 #include "Includes/obfuscate.h"
@@ -32,6 +33,12 @@ static CrmCoreCallbacks g_Core{};
 static bool g_CoreLoaded = false;
 
 // 1 = cheaper lines/shapes (no anti-aliasing, fewer circle segments). Set to 0 for smooth edges.
+// 1 = while the line drawing is on screen and the screen is not touched, the core runs every 2nd frame
+// (the previous frame is shown again in between). Set to 0 to run the core every frame.
+#ifndef MOD_CORE_FRAME_SKIP
+#define MOD_CORE_FRAME_SKIP 1
+#endif
+
 #ifndef MOD_FAST_LINES
 #define MOD_FAST_LINES 1
 #endif
@@ -51,37 +58,97 @@ static int HostIsMouseClicked(int button) {
 static int HostWantCaptureMouse() {
     return (ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse) ? 1 : 0;
 }
+// ---- line thickness slider (feature id 28, set from the menu, never forwarded to the core) ----
+#define MOD_LINE_THICKNESS_ID 28
+#define MOD_LINE_THICKNESS_DEFAULT 3
+static std::atomic<int> g_LineThickness{MOD_LINE_THICKNESS_DEFAULT};
+static inline float ScaleThickness(float t) {
+    float v = t * ((float)g_LineThickness.load(std::memory_order_relaxed) / (float)MOD_LINE_THICKNESS_DEFAULT);
+    return v < 1.0f ? 1.0f : v;
+}
+
+// ---- every shape the core draws in a frame is remembered, so a frame can be shown again without
+// ---- running the core's (heavy) prediction code again
+enum RecType : unsigned char { REC_LINE, REC_CIRCLE, REC_CIRCLE_FILLED, REC_RECT_FILLED, REC_RECT, REC_TEXT };
+struct RecCmd {
+    RecType type;
+    float a, b, c, d, e;
+    uint32_t col;
+    int seg;
+    std::string text;
+};
+static std::vector<RecCmd> g_Rec;
+static bool g_Recording = false;
+
+static void EmitLine(float x1, float y1, float x2, float y2, uint32_t col, float thickness) {
+    if (ImDrawList* draw = FgDraw()) draw->AddLine(ImVec2(x1, y1), ImVec2(x2, y2), col, ScaleThickness(thickness));
+}
+static void EmitCircle(float cx, float cy, float radius, uint32_t col, int segments, float thickness) {
+    if (ImDrawList* draw = FgDraw()) draw->AddCircle(ImVec2(cx, cy), radius, col, segments, thickness);
+}
+static void EmitCircleFilled(float cx, float cy, float radius, uint32_t col, int segments) {
+    if (ImDrawList* draw = FgDraw()) draw->AddCircleFilled(ImVec2(cx, cy), radius, col, segments);
+}
+static void EmitRectFilled(float x1, float y1, float x2, float y2, uint32_t col, float rounding) {
+    if (ImDrawList* draw = FgDraw()) draw->AddRectFilled(ImVec2(x1, y1), ImVec2(x2, y2), col, rounding);
+}
+static void EmitRect(float x1, float y1, float x2, float y2, uint32_t col, float rounding, float thickness) {
+    if (ImDrawList* draw = FgDraw()) draw->AddRect(ImVec2(x1, y1), ImVec2(x2, y2), col, rounding, 0, thickness);
+}
+static void EmitText(float x, float y, uint32_t col, const char* text) {
+    if (ImDrawList* draw = FgDraw()) draw->AddText(ImVec2(x, y), col, text);
+}
+
 static void HostAddLine(float x1, float y1, float x2, float y2, uint32_t col, float thickness) {
-    if (ImDrawList* draw = FgDraw()) {
-        draw->AddLine(ImVec2(x1, y1), ImVec2(x2, y2), col, thickness);
-    }
+    if (g_Recording) g_Rec.push_back({REC_LINE, x1, y1, x2, y2, thickness, col, 0, std::string()});
+    EmitLine(x1, y1, x2, y2, col, thickness);
 }
 static void HostAddCircle(float cx, float cy, float radius, uint32_t col, int segments, float thickness) {
-    if (ImDrawList* draw = FgDraw()) {
-        draw->AddCircle(ImVec2(cx, cy), radius, col, segments, thickness);
-    }
+    if (g_Recording) g_Rec.push_back({REC_CIRCLE, cx, cy, radius, thickness, 0, col, segments, std::string()});
+    EmitCircle(cx, cy, radius, col, segments, thickness);
 }
 static void HostAddCircleFilled(float cx, float cy, float radius, uint32_t col, int segments) {
-    if (ImDrawList* draw = FgDraw()) {
-        draw->AddCircleFilled(ImVec2(cx, cy), radius, col, segments);
-    }
+    if (g_Recording) g_Rec.push_back({REC_CIRCLE_FILLED, cx, cy, radius, 0, 0, col, segments, std::string()});
+    EmitCircleFilled(cx, cy, radius, col, segments);
 }
 static void HostAddRectFilled(float x1, float y1, float x2, float y2, uint32_t col, float rounding) {
-    if (ImDrawList* draw = FgDraw()) {
-        draw->AddRectFilled(ImVec2(x1, y1), ImVec2(x2, y2), col, rounding);
-    }
+    if (g_Recording) g_Rec.push_back({REC_RECT_FILLED, x1, y1, x2, y2, rounding, col, 0, std::string()});
+    EmitRectFilled(x1, y1, x2, y2, col, rounding);
 }
 static void HostAddRect(float x1, float y1, float x2, float y2, uint32_t col, float rounding, float thickness) {
-    if (ImDrawList* draw = FgDraw()) {
-        draw->AddRect(ImVec2(x1, y1), ImVec2(x2, y2), col, rounding, 0, thickness);
+    if (g_Recording) {
+        // rounding in .e, thickness stored in .seg-free slot via text-less pair: keep both
+        RecCmd r{REC_RECT, x1, y1, x2, y2, rounding, col, 0, std::string()};
+        r.seg = 0;
+        g_Rec.push_back(r);
+        g_Rec.back().text.assign(reinterpret_cast<const char*>(&thickness), sizeof(float));
     }
+    EmitRect(x1, y1, x2, y2, col, rounding, thickness);
 }
 static void HostAddText(float x, float y, uint32_t col, const char* text) {
     if (!text) return;
-    if (ImDrawList* draw = FgDraw()) {
-        draw->AddText(ImVec2(x, y), col, text);
+    if (g_Recording) g_Rec.push_back({REC_TEXT, x, y, 0, 0, 0, col, 0, std::string(text)});
+    EmitText(x, y, col, text);
+}
+
+static void ReplayRecorded() {
+    for (const RecCmd& r : g_Rec) {
+        switch (r.type) {
+            case REC_LINE:          EmitLine(r.a, r.b, r.c, r.d, r.col, r.e); break;
+            case REC_CIRCLE:        EmitCircle(r.a, r.b, r.c, r.col, r.seg, r.d); break;
+            case REC_CIRCLE_FILLED: EmitCircleFilled(r.a, r.b, r.c, r.col, r.seg); break;
+            case REC_RECT_FILLED:   EmitRectFilled(r.a, r.b, r.c, r.d, r.col, r.e); break;
+            case REC_RECT: {
+                float th = 1.0f;
+                if (r.text.size() == sizeof(float)) std::memcpy(&th, r.text.data(), sizeof(float));
+                EmitRect(r.a, r.b, r.c, r.d, r.col, r.e, th);
+                break;
+            }
+            case REC_TEXT:          EmitText(r.a, r.b, r.col, r.text.c_str()); break;
+        }
     }
 }
+
 static void HostCalcTextSize(const char* text, float* outW, float* outH) {
     ImVec2 sz = (text && ImGui::GetCurrentContext()) ? ImGui::CalcTextSize(text) : ImVec2(0, 0);
     if (outW) *outW = sz.x;
@@ -494,7 +561,21 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
 
                 g_FgDraw = ImGui::GetForegroundDrawList();
                 if (g_CoreLoaded && g_Core.initialized && g_Core.onFrame) {
-                    g_Core.onFrame((float)g_ScreenWidth, (float)g_ScreenHeight);
+                    static unsigned frameNo = 0;
+                    ++frameNo;
+                    bool touching = io.MouseDown[0] || io.MouseDown[1] || io.MouseDown[2] || io.MouseClicked[0] ||
+                                    io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
+                    // While the core's lines are on screen and nobody is touching, run the core every 2nd
+                    // frame only and show the previous frame's shapes again in between.
+                    bool replayOnly = MOD_CORE_FRAME_SKIP && !g_Rec.empty() && !touching && (frameNo & 1u);
+                    if (replayOnly) {
+                        ReplayRecorded();
+                    } else {
+                        g_Rec.clear();
+                        g_Recording = true;
+                        g_Core.onFrame((float)g_ScreenWidth, (float)g_ScreenHeight);
+                        g_Recording = false;
+                    }
                 }
                 g_FgDraw = nullptr;
 
@@ -615,6 +696,7 @@ static jobjectArray JniGetFeatureList(JNIEnv* env, jobject context) {
         OBFUSCATE("Global_19_Toggle_Auto Queue"),
         OBFUSCATE("Tab_Visuals"),
         OBFUSCATE("TabAdd_True_1_Toggle_Show Prediction"),
+        OBFUSCATE("TabAdd_28_SeekBar_Line Thickness_1_10_3"),
         OBFUSCATE("TabAdd_True_2_Toggle_Highlight Pockets"),
         OBFUSCATE("TabAdd_True_18_Toggle_Freeze Shot Lines"),
         OBFUSCATE("Tab_Play"),
@@ -646,6 +728,10 @@ static jobjectArray JniGetFeatureList(JNIEnv* env, jobject context) {
 }
 
 static void JniChanges(JNIEnv*, jclass, jobject, jint featNum, jstring, jint value, jboolean boolean, jstring) {
+    if (featNum == MOD_LINE_THICKNESS_ID) {
+        g_LineThickness.store(value < 1 ? 1 : (value > 10 ? 10 : value));
+        return;
+    }
     if (EnsureCoreBootstrapped() && g_Core.onChange) {
         g_Core.onChange(featNum, value, boolean ? 1 : 0);
     }
@@ -660,6 +746,7 @@ static jstring JniGetFeatureStatus(JNIEnv* env, jobject, jint feature) {
 }
 
 static jint JniGetFeatureValue(JNIEnv*, jobject, jint feature) {
+    if (feature == MOD_LINE_THICKNESS_ID) return g_LineThickness.load();
     if (EnsureCoreBootstrapped() && g_Core.getFeatureValue) {
         return g_Core.getFeatureValue(feature);
     }
