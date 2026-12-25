@@ -77,7 +77,7 @@ static std::atomic<int> g_ColStriker{1};      // palette index, see PaletteCol()
 static std::atomic<int> g_ColMine{2};
 static std::atomic<int> g_ColOpp{3};
 static std::atomic<int> g_ColQueen{4};
-static std::atomic<int> g_Refresh{2};         // core runs every Nth frame while lines are visible
+static std::atomic<int> g_Refresh{1};         // core runs every Nth frame while lines are visible (1 = every frame)
 static std::atomic<int> g_SmartColors{1};
 
 static inline bool ModOwnsFeature(int id) { return id >= MOD_FEAT_THICKNESS && id <= MOD_FEAT_SMART; }
@@ -252,11 +252,7 @@ static bool EnsureCoreBootstrapped() {
     cfg.modCredit = MOD_CREDIT;
     cfg.modStatusFree = MOD_FREE_STATUS;
     cfg.modFreeExpiry = MOD_FREE_EXPIRY_TEXT;
-#if defined(MOD_RANDOM_KEY_LOGIN) && MOD_RANDOM_KEY_LOGIN
-    cfg.panelUrl = OBFUSCATE("random");
-#else
     cfg.panelUrl = MOD_PANEL_URL;
-#endif
     cfg.panelGame = MOD_PANEL_GAME;
     cfg.panelSalt = MOD_PANEL_SALT;
     cfg.paramGame = MOD_PANEL_PARAM_GAME;
@@ -286,20 +282,6 @@ static bool EnsureCoreBootstrapped() {
     }
     g_Core = cb;
     g_CoreLoaded = true;
-#if defined(MOD_RANDOM_KEY_LOGIN) && MOD_RANDOM_KEY_LOGIN
-    // Built-in login is closed: let the core accept itself in its offline mode so no login screen is needed.
-    if (!MOD_LOGIN_ENABLED && g_Core.prepareAuth && g_Core.finishAuth &&
-        !(g_Core.isKeyAuthenticated && g_Core.isKeyAuthenticated())) {
-        char wire[4096]{};
-        char err[512]{};
-        uint64_t tok = 0;
-        if (g_Core.prepareAuth("MAZMODZ", "maz-local", "1.0", 0, wire, sizeof(wire), err, sizeof(err), &tok) &&
-            std::strcmp(wire, OBFUSCATE("__HWM_LOCAL__")) == 0) {
-            char finishErr[512]{};
-            g_Core.finishAuth(tok, wire, std::strlen(wire), 0, finishErr, sizeof(finishErr));
-        }
-    }
-#endif
     return true;
 }
 
@@ -435,12 +417,7 @@ static jstring CheckCrmKey(JNIEnv* env, jobject context, jstring userKey, bool r
         return AuthLabel(env, "ERR|AUTH_LIB: Core module libHwMods.so unavailable.");
     }
     if (!MOD_LOGIN_ENABLED) {
-        if (g_Core.isKeyAuthenticated && g_Core.isKeyAuthenticated()) {
-            return env->NewStringUTF("OK|");
-        }
-        char expErr[256]{};
-        if (g_Core.getFeatureStatus) g_Core.getFeatureStatus(0, expErr, sizeof(expErr));
-        return AuthLabel(env, std::string("ERR|") + (expErr[0] ? expErr : "Login rejected"));
+        return env->NewStringUTF("OK|");
     }
 
     std::string license;
@@ -469,19 +446,6 @@ static jstring CheckCrmKey(JNIEnv* env, jobject context, jstring userKey, bool r
     std::string response;
     std::string transportErr;
     const size_t wireLen = std::strlen(wireBuf);
-
-    if (std::strcmp(wireBuf, OBFUSCATE("__HWM_LOCAL__")) == 0) {
-        char finishErr[512]{};
-        const int finished = g_Core.finishAuth(
-            attemptTok, wireBuf, wireLen,
-            renewal ? 1 : 0, finishErr, sizeof(finishErr));
-        if (finished) {
-            return env->NewStringUTF("OK|");
-        }
-        std::string error = finishErr[0] ? std::string(finishErr) : std::string("Login rejected");
-        jstring res = AuthLabel(env, "ERR|" + error);
-        return res ? res : env->NewStringUTF("ERR|Login rejected");
-    }
 
     if (env->PushLocalFrame(24) == 0) {
         jclass transport = env->FindClass(OBFUSCATE("com/easyvictory/mods/CrmAuth"));
@@ -604,10 +568,10 @@ static void InitImGui() {
 // ---- smart line colours: find out which puck every line belongs to, then recolour it ----
 enum PuckClass { CLS_UNKNOWN = 0, CLS_STRIKER, CLS_BLACK, CLS_WHITE, CLS_QUEEN };
 struct LineChain { uint32_t rgb; float sx, sy, ex, ey; int cls; };
-struct ClassCacheEnt { float x, y; int cls; unsigned frame; };
+struct TrackedPuck { float x, y; int cls; unsigned seen; unsigned checked; };
 static std::vector<LineChain> g_Chains;
 static std::vector<int> g_RecChain;
-static std::vector<ClassCacheEnt> g_ClassCache;
+static std::vector<TrackedPuck> g_Tracked;
 static std::vector<std::pair<float, float>> g_SampleQueue;
 static unsigned g_FrameNo = 0;
 
@@ -615,25 +579,6 @@ static void QueueSample(float x, float y) {
     for (const auto& q : g_SampleQueue)
         if (std::fabs(q.first - x) < 8.0f && std::fabs(q.second - y) < 8.0f) return;
     if (g_SampleQueue.size() < 32) g_SampleQueue.emplace_back(x, y);
-}
-
-static int LookupClass(float x, float y) {
-    for (const auto& e : g_ClassCache) {
-        if (std::fabs(e.x - x) < 8.0f && std::fabs(e.y - y) < 8.0f) {
-            if (g_FrameNo - e.frame > 90) QueueSample(x, y);   // look again now and then
-            return e.cls;
-        }
-    }
-    QueueSample(x, y);
-    return CLS_UNKNOWN;
-}
-
-static void StoreClass(float x, float y, int cls) {
-    for (auto& e : g_ClassCache) {
-        if (std::fabs(e.x - x) < 8.0f && std::fabs(e.y - y) < 8.0f) { e.x = x; e.y = y; e.cls = cls; e.frame = g_FrameNo; return; }
-    }
-    if (g_ClassCache.size() >= 96) g_ClassCache.erase(g_ClassCache.begin(), g_ClassCache.begin() + 32);
-    g_ClassCache.push_back({x, y, cls, g_FrameNo});
 }
 
 static int ClassifyMean(float r, float g, float b) {
@@ -668,7 +613,17 @@ static void SampleBatch() {
         float sr = 0, sg = 0, sb = 0;
         for (int i = 0; i < N * N; ++i) { sr += buf[i * 4]; sg += buf[i * 4 + 1]; sb += buf[i * 4 + 2]; }
         const float inv = 1.0f / (float)(N * N);
-        StoreClass(q.first, q.second, ClassifyMean(sr * inv, sg * inv, sb * inv));
+        const int cls = ClassifyMean(sr * inv, sg * inv, sb * inv);
+        int best = -1;
+        float bestD = 24.0f * 24.0f;
+        for (size_t t = 0; t < g_Tracked.size(); ++t) {
+            float dx = g_Tracked[t].x - q.first, dy = g_Tracked[t].y - q.second;
+            if (dx * dx + dy * dy < bestD) { bestD = dx * dx + dy * dy; best = (int)t; }
+        }
+        if (best >= 0) {
+            g_Tracked[best].checked = g_FrameNo;
+            if (cls != CLS_UNKNOWN) g_Tracked[best].cls = cls;
+        }
     }
     glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPack);
@@ -725,9 +680,47 @@ static void ProcessColours() {
             if (g_Chains[k].rgb == rgb) { g_RecChain[i] = (int)k; break; }
         }
     }
-    // 3) which puck does each chain start at?
-    for (auto& c : g_Chains) {
-        c.cls = IsWhiteRgb(c.rgb) ? (int)CLS_STRIKER : LookupClass(c.sx, c.sy);
+    // 3) which puck does each chain start at?  Pucks are followed from frame to frame, so a puck keeps its
+    //    colour while it moves and only has to be looked at once.
+    for (auto& c : g_Chains) c.cls = IsWhiteRgb(c.rgb) ? (int)CLS_STRIKER : -1;
+    {
+        struct Pair { float d2; int chain; int trk; };
+        static std::vector<Pair> pairs;
+        pairs.clear();
+        const float R = std::max(60.0f, 0.09f * (float)g_ScreenWidth);
+        const float R2 = R * R;
+        for (size_t i = 0; i < g_Chains.size(); ++i) {
+            if (g_Chains[i].cls != -1) continue;
+            for (size_t j = 0; j < g_Tracked.size(); ++j) {
+                const float dx = g_Tracked[j].x - g_Chains[i].sx, dy = g_Tracked[j].y - g_Chains[i].sy;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 <= R2) pairs.push_back({d2, (int)i, (int)j});
+            }
+        }
+        std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.d2 < b.d2; });
+        std::vector<char> chainDone(g_Chains.size(), 0), trkDone(g_Tracked.size(), 0);
+        for (const Pair& pr : pairs) {
+            if (chainDone[pr.chain] || trkDone[pr.trk]) continue;
+            chainDone[pr.chain] = 1;
+            trkDone[pr.trk] = 1;
+            TrackedPuck& t = g_Tracked[pr.trk];
+            t.x = g_Chains[pr.chain].sx;
+            t.y = g_Chains[pr.chain].sy;
+            t.seen = g_FrameNo;
+            g_Chains[pr.chain].cls = t.cls;
+            if (t.cls == CLS_UNKNOWN || g_FrameNo - t.checked > 120) QueueSample(t.x, t.y);
+        }
+        for (size_t i = 0; i < g_Chains.size(); ++i) {
+            if (g_Chains[i].cls != -1) continue;
+            g_Chains[i].cls = CLS_UNKNOWN;
+            g_Tracked.push_back({g_Chains[i].sx, g_Chains[i].sy, CLS_UNKNOWN, g_FrameNo, 0u});
+            QueueSample(g_Chains[i].sx, g_Chains[i].sy);
+        }
+        // forget pucks that have not been seen for a while
+        for (size_t j = 0; j < g_Tracked.size();) {
+            if (g_FrameNo - g_Tracked[j].seen > 240 || g_Tracked.size() > 64) g_Tracked.erase(g_Tracked.begin() + j);
+            else ++j;
+        }
     }
     // 4) recolour
     for (size_t i = 0; i < g_Rec.size(); ++i) {
@@ -776,7 +769,7 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
                         if (sampleWait > 0) --sampleWait;
                         if (!g_SampleQueue.empty() && sampleWait == 0) {
                             SampleBatch();      // before our overlay is drawn, so only the game picture is read
-                            sampleWait = 8;
+                            sampleWait = 2;
                         }
                     }
                     ReplayRecorded();
@@ -832,13 +825,7 @@ static jboolean JniIsKeyAuthenticated(JNIEnv*, jobject) {
     return (EnsureCoreBootstrapped() && g_Core.isKeyAuthenticated && g_Core.isKeyAuthenticated()) ? JNI_TRUE : JNI_FALSE;
 }
 static jboolean JniIsLoginEnabled(JNIEnv*, jobject) {
-    if (!MOD_LOGIN_ENABLED) {
-        if (EnsureCoreBootstrapped() && g_Core.isKeyAuthenticated && !g_Core.isKeyAuthenticated()) {
-            return JNI_TRUE;
-        }
-        return JNI_FALSE;
-    }
-    return JNI_TRUE;
+    return MOD_LOGIN_ENABLED ? JNI_TRUE : JNI_FALSE;
 }
 static void JniSetFreeMode(JNIEnv*, jobject, jboolean freeMode) {
     if (EnsureCoreBootstrapped() && g_Core.setFreeMode) {
@@ -910,7 +897,7 @@ static jobjectArray JniGetFeatureList(JNIEnv* env, jobject context) {
         OBFUSCATE("TabAdd_31_ColorGrid_My Pucks Colour_Select colour,White,Black,Yellow,Red,Cyan,Green,Blue,Orange,Pink,Purple_2_#FFFFFF,#9A9A9A,#FFD400,#FF2222,#00E5FF,#22DD55,#2F6BFF,#FF8A00,#FF5FB5,#A24BFF"),
         OBFUSCATE("TabAdd_32_ColorGrid_Opponent Pucks Colour_Select colour,White,Black,Yellow,Red,Cyan,Green,Blue,Orange,Pink,Purple_3_#FFFFFF,#9A9A9A,#FFD400,#FF2222,#00E5FF,#22DD55,#2F6BFF,#FF8A00,#FF5FB5,#A24BFF"),
         OBFUSCATE("TabAdd_33_ColorGrid_Queen Colour_Select colour,White,Black,Yellow,Red,Cyan,Green,Blue,Orange,Pink,Purple_4_#FFFFFF,#9A9A9A,#FFD400,#FF2222,#00E5FF,#22DD55,#2F6BFF,#FF8A00,#FF5FB5,#A24BFF"),
-        OBFUSCATE("TabAdd_34_SeekBar_Prediction Refresh_1_4_2"),
+        OBFUSCATE("TabAdd_34_SeekBar_Prediction Refresh_1_4_1"),
         OBFUSCATE("Tab_Play"),
         OBFUSCATE("TabAdd_True_5_Toggle_Auto Aim Target"),
         OBFUSCATE("TabAdd_13_NativeSpinner_Autoplay_Off,V1 | Fast,V2 | Natural,V3 | 360 Scan"),
