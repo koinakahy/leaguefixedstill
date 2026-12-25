@@ -10,6 +10,9 @@
 // Login gate: true = show key login screen, false = skip login and unlock directly
 #define MOD_LOGIN_ENABLED false
 
+// Core offline mode (login screen stays closed; the MAZ key system is the real key gate)
+#define MOD_RANDOM_KEY_LOGIN true
+
 // Mod identity & UI labels (@HwMods | @GoToHellxD)
 #define MOD_NAME "MAZ_MODZ"
 #define MOD_SUBTITLE "Carrom Pool Mod Menu | @mazmodz"

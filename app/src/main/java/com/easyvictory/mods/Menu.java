@@ -18,10 +18,12 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.BitmapFactory;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -52,6 +54,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.RelativeLayout;
@@ -205,6 +208,10 @@ public class Menu extends Service {
     // ClassLoader that holds the MAZ key system (null when it is in the app dex or not loaded)
     native ClassLoader getMazLoader();
 
+    // skin pictures live in the native code; the menu decodes them and sends the pixels back for OpenGL
+    native byte[] getSkinPng(int slot);
+    native void setSkinPixels(int slot, int w, int h, int[] argb);
+
     native String getModStatus();
 
     native String getModCredit();
@@ -307,6 +314,7 @@ public class Menu extends Service {
 
         // Hide the menu until the key system accepts a key; keep the key system's own capsule hidden
         EvIcons.sSkipRoot = rootFrame;
+        new Thread(new Runnable() { public void run() { ensureSkinsLoaded(); } }).start();
         EvIcons.startKeyChipHider();
         keyGateOpen = computeKeyGate();
         if (rootFrame != null && !keyGateOpen) rootFrame.setVisibility(View.INVISIBLE);
@@ -1300,6 +1308,13 @@ public class Menu extends Service {
                     linearLayout.addView(nsView);
                     break;
                 }
+                case "SkinPick":
+                    linearLayout.addView(SkinPick(featNum, strSplit[1],
+                            Integer.parseInt(strSplit[2]), Integer.parseInt(strSplit[3])));
+                    break;
+                case "TrailColor":
+                    linearLayout.addView(TrailColor(featNum, strSplit[1]));
+                    break;
                 case "ChoiceGrid":
                     linearLayout.addView(ChoiceGrid(featNum, strSplit[1], strSplit[2],
                             strSplit.length > 3 ? Integer.parseInt(strSplit[3]) : 0, ""));
@@ -1779,6 +1794,258 @@ public class Menu extends Service {
 
     // Generic presentation only: IDs, prices and match decisions come from JNI.
     // Item zero is the unselected placeholder; buttons preserve native indices.
+    // ------------------------------------------------------------------ skins & effects UI
+    private final Bitmap[] skinThumbs = new Bitmap[13];
+    private boolean skinsLoaded = false;
+
+    private synchronized void ensureSkinsLoaded() {
+        if (skinsLoaded) return;
+        for (int i = 0; i < skinThumbs.length; ++i) {
+            try {
+                byte[] png = getSkinPng(i);
+                if (png == null) continue;
+                Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
+                if (bmp == null) continue;
+                skinThumbs[i] = bmp;
+                int w = bmp.getWidth(), h = bmp.getHeight();
+                int[] px = new int[w * h];
+                bmp.getPixels(px, 0, w, 0, 0, w, h);
+                setSkinPixels(i, w, h, px);
+            } catch (Throwable ignored) { }
+        }
+        skinsLoaded = true;
+    }
+
+    private Button smallButton(String text, int fill, int textColor) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(11.0f);
+        b.setTextColor(textColor);
+        b.setPadding(dp(10), 0, dp(10), 0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(dp(34));
+        b.setBackground(EvIcons.cardBackground(this, fill, EvIcons.BORDER_GOLD, 8f, 1));
+        return b;
+    }
+
+    private View SkinPick(final int featNum, final String featName, final int slotBase, final int count) {
+        final LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        EvIcons.styleFeatureCard(this, card, 56);
+        final ImageView preview = new ImageView(this);
+        preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        card.addView(preview, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        final TextView label = new TextView(this);
+        label.setTextColor(EvIcons.TEXT_WHITE);
+        label.setTextSize(12.0f);
+        label.setPadding(dp(10), 0, dp(6), 0);
+        LinearLayout.LayoutParams lpl = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        card.addView(label, lpl);
+        final Button select = smallButton("Select", EvIcons.GOLD, EvIcons.TEXT_WHITE);
+        card.addView(select, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
+        final int[] current = {Math.max(0, Math.min(count, Preferences.loadPrefInt(featName, featNum)))};
+        final Runnable refresh = new Runnable() {
+            @Override public void run() {
+                label.setText(featName + (current[0] == 0 ? "\nNone" : "\nSkin " + current[0]));
+                Bitmap b = current[0] > 0 ? skinThumbs[slotBase + current[0] - 1] : null;
+                preview.setImageBitmap(b);
+                preview.setBackground(b == null
+                        ? EvIcons.cardBackground(Menu.this, 0x22000000, 0x55FFFFFF, 20f, 1) : null);
+            }
+        };
+        refresh.run();
+        select.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showSkinPopup(card, featName, featNum, featName, slotBase, count, current, refresh);
+            }
+        });
+        return card;
+    }
+
+    private void showSkinPopup(View anchor, String title, final int featNum, final String featName,
+                               final int slotBase, int count, final int[] current, final Runnable onPicked) {
+        ensureSkinsLoaded();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setPadding(dp(12), dp(10), dp(12), dp(12));
+        box.setBackground(EvIcons.cardBackground(this, 0xFF160604, EvIcons.GOLD, 12f, 2));
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(EvIcons.GOLD);
+        t.setTextSize(14.0f);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        t.setPadding(0, 0, 0, dp(8));
+        box.addView(t);
+        final PopupWindow[] pw = new PopupWindow[1];
+        LinearLayout row = null;
+        for (int i = 0; i < count; ++i) {
+            if (i % 3 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER);
+                box.addView(row);
+            }
+            final int idx = i + 1;
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            iv.setImageBitmap(skinThumbs[slotBase + i]);
+            boolean sel = current[0] == idx;
+            iv.setPadding(dp(3), dp(3), dp(3), dp(3));
+            iv.setBackground(EvIcons.cardBackground(this, 0x00000000, sel ? EvIcons.GOLD_BRIGHT : 0x33FFFFFF, 40f, sel ? 3 : 1));
+            iv.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    current[0] = idx;
+                    Preferences.changeFeatureInt(featName, featNum, idx);
+                    onPicked.run();
+                    if (pw[0] != null) pw[0].dismiss();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(72), dp(72));
+            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            row.addView(iv, lp);
+        }
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.CENTER);
+        bottom.setPadding(0, dp(8), 0, 0);
+        Button none = smallButton("None (remove)", 0xFF3A0F0A, EvIcons.TEXT_WHITE);
+        none.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                current[0] = 0;
+                Preferences.changeFeatureInt(featName, featNum, 0);
+                onPicked.run();
+                if (pw[0] != null) pw[0].dismiss();
+            }
+        });
+        Button close = smallButton("Close", 0xFF2A2A2A, EvIcons.TEXT_MUTED);
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { if (pw[0] != null) pw[0].dismiss(); }
+        });
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        blp.setMargins(dp(4), 0, dp(4), 0);
+        bottom.addView(none, blp);
+        bottom.addView(close, blp);
+        box.addView(bottom);
+        pw[0] = new PopupWindow(box, dp(272), WRAP_CONTENT, false);
+        pw[0].setBackgroundDrawable(new ColorDrawable(0));
+        pw[0].setOutsideTouchable(true);
+        pw[0].showAtLocation(anchor, Gravity.CENTER, 0, 0);
+    }
+
+    private static final int[] TRAIL_PRESETS = {0x00E5FF, 0xFF2BD6, 0xFFD400, 0x22DD55, 0xFF2A2A};
+
+    private GradientDrawable swatchDrawable(int rgb, boolean selected, boolean off) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(off ? 0xFF1A1A1A : (0xFF000000 | rgb));
+        g.setStroke(dp(selected ? 3 : 1), selected ? 0xFFFFFFFF : 0x66FFFFFF);
+        return g;
+    }
+
+    private View TrailColor(final int featNum, final String featName) {
+        final LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        EvIcons.styleFeatureCard(this, card, 52);
+        final TextView label = new TextView(this);
+        label.setTextColor(EvIcons.TEXT_WHITE);
+        label.setTextSize(11.0f);
+        label.setPadding(0, 0, 0, dp(4));
+        card.addView(label);
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(row);
+        final int[] current = {Preferences.loadPrefInt(featName, featNum) & 0xFFFFFF};
+        final View[] sw = new View[TRAIL_PRESETS.length + 2];   // [0] off, [1..5] presets, [6] wheel
+        final Runnable refresh = new Runnable() {
+            @Override public void run() {
+                label.setText(featName + (current[0] == 0 ? ": Off" : ""));
+                boolean preset = false;
+                sw[0].setBackground(swatchDrawable(0, current[0] == 0, true));
+                for (int i = 0; i < TRAIL_PRESETS.length; ++i) {
+                    boolean sel = current[0] == TRAIL_PRESETS[i];
+                    if (sel) preset = true;
+                    sw[i + 1].setBackground(swatchDrawable(TRAIL_PRESETS[i], sel, false));
+                }
+                GradientDrawable wheel = new GradientDrawable();
+                wheel.setShape(GradientDrawable.OVAL);
+                wheel.setGradientType(GradientDrawable.SWEEP_GRADIENT);
+                wheel.setColors(new int[]{0xFFFF0000, 0xFFFFFF00, 0xFF00FF00, 0xFF00FFFF, 0xFF0000FF, 0xFFFF00FF, 0xFFFF0000});
+                boolean custom = current[0] != 0 && !preset;
+                wheel.setStroke(dp(custom ? 3 : 1), custom ? 0xFFFFFFFF : 0x66FFFFFF);
+                sw[TRAIL_PRESETS.length + 1].setBackground(wheel);
+            }
+        };
+        for (int i = 0; i < sw.length; ++i) {
+            View v = new View(this);
+            sw[i] = v;
+            final int which = i;
+            v.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    if (which == 0) {
+                        current[0] = 0;
+                    } else if (which <= TRAIL_PRESETS.length) {
+                        current[0] = TRAIL_PRESETS[which - 1];
+                    } else {
+                        showWheelPopup(card, featName, featNum, current, refresh);
+                        return;
+                    }
+                    Preferences.changeFeatureInt(featName, featNum, current[0]);
+                    refresh.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(30), dp(30));
+            lp.setMargins(0, 0, dp(7), 0);
+            row.addView(v, lp);
+        }
+        refresh.run();
+        return card;
+    }
+
+    private void showWheelPopup(View anchor, final String featName, final int featNum,
+                                final int[] current, final Runnable onChanged) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setPadding(dp(12), dp(10), dp(12), dp(12));
+        box.setBackground(EvIcons.cardBackground(this, 0xFF160604, EvIcons.GOLD, 12f, 2));
+        TextView t = new TextView(this);
+        t.setText(featName + " colour");
+        t.setTextColor(EvIcons.GOLD);
+        t.setTextSize(14.0f);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        t.setPadding(0, 0, 0, dp(8));
+        box.addView(t);
+        final ColorWheelView wheel = new ColorWheelView(this);
+        box.addView(wheel, new LinearLayout.LayoutParams(dp(220), dp(220)));
+        final View preview = new View(this);
+        preview.setBackground(swatchDrawable(current[0] != 0 ? current[0] : 0xFFFFFF, false, false));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(60), dp(24));
+        plp.setMargins(0, dp(8), 0, dp(4));
+        box.addView(preview, plp);
+        final PopupWindow[] pw = new PopupWindow[1];
+        wheel.setListener(new ColorWheelView.Listener() {
+            @Override public void onColor(int rgb) {
+                current[0] = rgb & 0xFFFFFF;
+                Preferences.changeFeatureInt(featName, featNum, current[0]);
+                preview.setBackground(swatchDrawable(current[0], false, false));
+                onChanged.run();
+            }
+        });
+        Button done = smallButton("Done", EvIcons.GOLD, EvIcons.TEXT_WHITE);
+        done.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { if (pw[0] != null) pw[0].dismiss(); }
+        });
+        box.addView(done, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
+        pw[0] = new PopupWindow(box, dp(260), WRAP_CONTENT, false);
+        pw[0].setBackgroundDrawable(new ColorDrawable(0));
+        pw[0].setOutsideTouchable(true);
+        pw[0].showAtLocation(anchor, Gravity.CENTER, 0, 0);
+    }
+
     private View ChoiceGrid(final int featNum, final String featName, final String list, final int defaultIndex,
                             final String colourList) {
         final String[] items = list.split(",");

@@ -296,6 +296,7 @@ final class EvIcons {
         if (low.contains("queue")) return "ev_icon_queue";
         if (low.contains("setting")) return "ev_icon_gear";
         if (low.contains("custom")) return "ev_icon_gear";
+        if (low.contains("skin")) return "ev_icon_layers";
         return "ev_icon_grid";
     }
 
@@ -1087,6 +1088,8 @@ final class EvIcons {
             suffix = "%";
         } else if (featName.contains("Line Thickness")) {
             formatted = String.valueOf(value);
+        } else if (featName.contains("Striker Size") || featName.contains("Puck Size")) {
+            formatted = value + "%";
         } else if (featName.contains("Goti Circle Size")) {
             formatted = String.valueOf(value);
             suffix = " px";

@@ -23,6 +23,7 @@
 #include "HwModsApi.h"
 #include "Menu.h"
 #include "MazKeyLoader.h"
+#include "SkinData.h"
 
 #include "ImGui/imgui.h"
 #include "ImGui/backends/imgui_impl_android.h"
@@ -69,6 +70,14 @@ static int HostWantCaptureMouse() {
 #define MOD_FEAT_QUEEN     33
 #define MOD_FEAT_REFRESH   34
 #define MOD_FEAT_SMART     35
+#define MOD_FEAT_SKIN_STRIKER 36
+#define MOD_FEAT_SKIN_PUCK    37
+#define MOD_FEAT_TRAIL_COLOR  38
+#define MOD_FEAT_TRAIL_LEN    39
+#define MOD_FEAT_POCKET_COLOR 40
+#define MOD_FEAT_POCKET_LEVEL 41
+#define MOD_FEAT_STRIKER_SIZE 42
+#define MOD_FEAT_PUCK_SIZE    43
 #define MOD_LINE_THICKNESS_DEFAULT 3
 
 static std::atomic<int> g_LineThickness{MOD_LINE_THICKNESS_DEFAULT};
@@ -77,10 +86,18 @@ static std::atomic<int> g_ColStriker{1};      // palette index, see PaletteCol()
 static std::atomic<int> g_ColMine{2};
 static std::atomic<int> g_ColOpp{3};
 static std::atomic<int> g_ColQueen{4};
-static std::atomic<int> g_Refresh{1};         // core runs every Nth frame while lines are visible (1 = every frame)
+static std::atomic<int> g_Refresh{2};         // core runs every Nth frame while lines are visible (1 = every frame)
 static std::atomic<int> g_SmartColors{1};
+static std::atomic<int> g_SkinStriker{0};     // 0 = none, 1..9
+static std::atomic<int> g_SkinPuck{0};        // 0 = none, 1..4
+static std::atomic<int> g_TrailRgb{0};        // 0 = off, else 0xRRGGBB
+static std::atomic<int> g_TrailLen{5};
+static std::atomic<int> g_PocketRgb{0};       // 0 = off, else 0xRRGGBB
+static std::atomic<int> g_PocketLevel{5};
+static std::atomic<int> g_StrikerSize{100};   // percent
+static std::atomic<int> g_PuckSize{100};      // percent
 
-static inline bool ModOwnsFeature(int id) { return id >= MOD_FEAT_THICKNESS && id <= MOD_FEAT_SMART; }
+static inline bool ModOwnsFeature(int id) { return id >= MOD_FEAT_THICKNESS && id <= MOD_FEAT_PUCK_SIZE; }
 
 static void ModSetFeature(int id, int value, bool b) {
     switch (id) {
@@ -92,6 +109,14 @@ static void ModSetFeature(int id, int value, bool b) {
         case MOD_FEAT_QUEEN:     g_ColQueen.store(value); break;
         case MOD_FEAT_REFRESH:   g_Refresh.store(value < 1 ? 1 : (value > 4 ? 4 : value)); break;
         case MOD_FEAT_SMART:     g_SmartColors.store(b ? 1 : 0); break;
+        case MOD_FEAT_SKIN_STRIKER: g_SkinStriker.store(value < 0 ? 0 : (value > 9 ? 9 : value)); break;
+        case MOD_FEAT_SKIN_PUCK:    g_SkinPuck.store(value < 0 ? 0 : (value > 4 ? 4 : value)); break;
+        case MOD_FEAT_TRAIL_COLOR:  g_TrailRgb.store(value & 0xFFFFFF); break;
+        case MOD_FEAT_TRAIL_LEN:    g_TrailLen.store(value < 1 ? 1 : (value > 10 ? 10 : value)); break;
+        case MOD_FEAT_POCKET_COLOR: g_PocketRgb.store(value & 0xFFFFFF); break;
+        case MOD_FEAT_POCKET_LEVEL: g_PocketLevel.store(value < 1 ? 1 : (value > 10 ? 10 : value)); break;
+        case MOD_FEAT_STRIKER_SIZE: g_StrikerSize.store(value < 50 ? 50 : (value > 150 ? 150 : value)); break;
+        case MOD_FEAT_PUCK_SIZE:    g_PuckSize.store(value < 50 ? 50 : (value > 150 ? 150 : value)); break;
     }
 }
 
@@ -105,6 +130,14 @@ static int ModGetFeature(int id) {
         case MOD_FEAT_QUEEN:     return g_ColQueen.load();
         case MOD_FEAT_REFRESH:   return g_Refresh.load();
         case MOD_FEAT_SMART:     return g_SmartColors.load();
+        case MOD_FEAT_SKIN_STRIKER: return g_SkinStriker.load();
+        case MOD_FEAT_SKIN_PUCK:    return g_SkinPuck.load();
+        case MOD_FEAT_TRAIL_COLOR:  return g_TrailRgb.load();
+        case MOD_FEAT_TRAIL_LEN:    return g_TrailLen.load();
+        case MOD_FEAT_POCKET_COLOR: return g_PocketRgb.load();
+        case MOD_FEAT_POCKET_LEVEL: return g_PocketLevel.load();
+        case MOD_FEAT_STRIKER_SIZE: return g_StrikerSize.load();
+        case MOD_FEAT_PUCK_SIZE:    return g_PuckSize.load();
     }
     return 0;
 }
@@ -252,7 +285,11 @@ static bool EnsureCoreBootstrapped() {
     cfg.modCredit = MOD_CREDIT;
     cfg.modStatusFree = MOD_FREE_STATUS;
     cfg.modFreeExpiry = MOD_FREE_EXPIRY_TEXT;
+#if defined(MOD_RANDOM_KEY_LOGIN) && MOD_RANDOM_KEY_LOGIN
+    cfg.panelUrl = OBFUSCATE("random");
+#else
     cfg.panelUrl = MOD_PANEL_URL;
+#endif
     cfg.panelGame = MOD_PANEL_GAME;
     cfg.panelSalt = MOD_PANEL_SALT;
     cfg.paramGame = MOD_PANEL_PARAM_GAME;
@@ -282,6 +319,20 @@ static bool EnsureCoreBootstrapped() {
     }
     g_Core = cb;
     g_CoreLoaded = true;
+#if defined(MOD_RANDOM_KEY_LOGIN) && MOD_RANDOM_KEY_LOGIN
+    // Built-in login is closed: let the core accept itself in its offline mode so no login screen is needed.
+    if (!MOD_LOGIN_ENABLED && g_Core.prepareAuth && g_Core.finishAuth &&
+        !(g_Core.isKeyAuthenticated && g_Core.isKeyAuthenticated())) {
+        char wire[4096]{};
+        char err[512]{};
+        uint64_t tok = 0;
+        if (g_Core.prepareAuth("MAZMODZ", "maz-local", "1.0", 0, wire, sizeof(wire), err, sizeof(err), &tok) &&
+            std::strcmp(wire, OBFUSCATE("__HWM_LOCAL__")) == 0) {
+            char finishErr[512]{};
+            g_Core.finishAuth(tok, wire, std::strlen(wire), 0, finishErr, sizeof(finishErr));
+        }
+    }
+#endif
     return true;
 }
 
@@ -417,7 +468,12 @@ static jstring CheckCrmKey(JNIEnv* env, jobject context, jstring userKey, bool r
         return AuthLabel(env, "ERR|AUTH_LIB: Core module libHwMods.so unavailable.");
     }
     if (!MOD_LOGIN_ENABLED) {
-        return env->NewStringUTF("OK|");
+        if (g_Core.isKeyAuthenticated && g_Core.isKeyAuthenticated()) {
+            return env->NewStringUTF("OK|");
+        }
+        char expErr[256]{};
+        if (g_Core.getFeatureStatus) g_Core.getFeatureStatus(0, expErr, sizeof(expErr));
+        return AuthLabel(env, std::string("ERR|") + (expErr[0] ? expErr : "Login rejected"));
     }
 
     std::string license;
@@ -446,6 +502,19 @@ static jstring CheckCrmKey(JNIEnv* env, jobject context, jstring userKey, bool r
     std::string response;
     std::string transportErr;
     const size_t wireLen = std::strlen(wireBuf);
+
+    if (std::strcmp(wireBuf, OBFUSCATE("__HWM_LOCAL__")) == 0) {
+        char finishErr[512]{};
+        const int finished = g_Core.finishAuth(
+            attemptTok, wireBuf, wireLen,
+            renewal ? 1 : 0, finishErr, sizeof(finishErr));
+        if (finished) {
+            return env->NewStringUTF("OK|");
+        }
+        std::string error = finishErr[0] ? std::string(finishErr) : std::string("Login rejected");
+        jstring res = AuthLabel(env, "ERR|" + error);
+        return res ? res : env->NewStringUTF("ERR|Login rejected");
+    }
 
     if (env->PushLocalFrame(24) == 0) {
         jclass transport = env->FindClass(OBFUSCATE("com/easyvictory/mods/CrmAuth"));
@@ -568,12 +637,95 @@ static void InitImGui() {
 // ---- smart line colours: find out which puck every line belongs to, then recolour it ----
 enum PuckClass { CLS_UNKNOWN = 0, CLS_STRIKER, CLS_BLACK, CLS_WHITE, CLS_QUEEN };
 struct LineChain { uint32_t rgb; float sx, sy, ex, ey; int cls; };
-struct TrackedPuck { float x, y; int cls; unsigned seen; unsigned checked; };
+struct TrackedPuck { float x, y, vx, vy; int cls; unsigned seen; unsigned checked; unsigned coreSeen; bool gone; };
 static std::vector<LineChain> g_Chains;
 static std::vector<int> g_RecChain;
 static std::vector<TrackedPuck> g_Tracked;
 static std::vector<std::pair<float, float>> g_SampleQueue;
-static unsigned g_FrameNo = 0;
+static unsigned g_FrameNo = 0;       // overlay frames
+static unsigned g_CoreFrame = 0;     // frames in which the core really ran
+
+// ---- state of the skins / trail / pocket effects ----
+struct TrailPt { float x, y; unsigned born; };
+struct Spark { float x, y, vx, vy, life, maxLife, r; unsigned char type; };
+static std::vector<TrailPt> g_Trail;
+static std::vector<Spark> g_Sparks;
+static std::vector<ImVec2> g_Pockets;      // learned from the core's pocket highlight circles
+static bool g_StrikerSeen = false;
+static float g_StrikerX = 0.0f, g_StrikerY = 0.0f;
+static unsigned g_StrikerFrame = 0;
+static uint32_t g_Rng = 2463534242u;
+static float Rand01() {
+    g_Rng ^= g_Rng << 13; g_Rng ^= g_Rng >> 17; g_Rng ^= g_Rng << 5;
+    return (float)(g_Rng & 0xFFFFFFu) / 16777216.0f;
+}
+static bool EffectsWanted() {
+    return g_SkinStriker.load() || g_SkinPuck.load() || g_TrailRgb.load() || g_PocketRgb.load();
+}
+
+static void SpawnSparks(float x, float y) {
+    const int lvl = g_PocketLevel.load();
+    const float sc = (float)g_ScreenWidth / 1080.0f;
+    const int n = 10 + lvl * 6;
+    for (int i = 0; i < n && g_Sparks.size() < 400; ++i) {
+        const float a = Rand01() * 6.2831853f;
+        const float sp = (80.0f + Rand01() * 320.0f) * sc * (0.6f + 0.1f * (float)lvl);
+        g_Sparks.push_back({x, y, std::cos(a) * sp, std::sin(a) * sp, 0.0f, 0.35f + Rand01() * 0.5f, (1.5f + Rand01() * 2.5f) * sc, 0});
+    }
+    g_Sparks.push_back({x, y, 0.0f, 0.0f, 0.0f, 0.30f, 12.0f * sc, 1});
+}
+
+// A puck that was moving and is not drawn any more has dropped into a pocket.
+static void MaybePocket(const TrackedPuck& t) {
+    if (!g_PocketRgb.load()) return;
+    const float W = (float)g_ScreenWidth;
+    const float speed = std::sqrt(t.vx * t.vx + t.vy * t.vy);
+    if (!g_Pockets.empty()) {
+        int best = -1;
+        float bestD = (0.22f * W) * (0.22f * W);
+        for (size_t i = 0; i < g_Pockets.size(); ++i) {
+            const float dx = g_Pockets[i].x - t.x, dy = g_Pockets[i].y - t.y;
+            if (dx * dx + dy * dy < bestD) { bestD = dx * dx + dy * dy; best = (int)i; }
+        }
+        if (best >= 0) SpawnSparks(g_Pockets[best].x, g_Pockets[best].y);
+    } else if (speed > 0.004f * W) {
+        SpawnSparks(t.x, t.y);   // pockets not known yet: show it where the puck was last seen
+    }
+}
+
+// The core's "Highlight Pockets" circles tell us where the pockets are.
+static void LearnPockets() {
+    struct G { uint32_t rgb; float r; std::vector<ImVec2> pts; };
+    static std::vector<G> groups;
+    groups.clear();
+    for (const RecCmd& c : g_Rec) {
+        if (c.type != REC_CIRCLE && c.type != REC_CIRCLE_FILLED) continue;
+        const uint32_t rgb = c.col & 0x00FFFFFFu;
+        G* g = nullptr;
+        for (auto& x : groups) if (x.rgb == rgb && std::fabs(x.r - c.c) < 1.5f) { g = &x; break; }
+        if (!g) { groups.push_back({rgb, c.c, {}}); g = &groups.back(); }
+        bool dup = false;
+        for (const auto& p : g->pts) if (std::fabs(p.x - c.a) < 20.0f && std::fabs(p.y - c.b) < 20.0f) { dup = true; break; }
+        if (!dup && g->pts.size() < 16) g->pts.push_back(ImVec2(c.a, c.b));
+    }
+    const float minSep = 0.35f * (float)g_ScreenWidth;
+    for (const auto& g : groups) {
+        if (g.pts.size() < 4) continue;
+        ImVec2 tl = g.pts[0], tr = g.pts[0], bl = g.pts[0], br = g.pts[0];
+        for (const auto& p : g.pts) {
+            if (p.x + p.y < tl.x + tl.y) tl = p;
+            if (p.x + p.y > br.x + br.y) br = p;
+            if (p.x - p.y > tr.x - tr.y) tr = p;
+            if (p.x - p.y < bl.x - bl.y) bl = p;
+        }
+        auto farApart = [&](const ImVec2& a, const ImVec2& b) { return std::fabs(a.x - b.x) + std::fabs(a.y - b.y) > minSep; };
+        if (farApart(tl, tr) && farApart(tl, bl) && farApart(br, tr) && farApart(br, bl) && farApart(tl, br)) {
+            g_Pockets.clear();
+            g_Pockets.push_back(tl); g_Pockets.push_back(tr); g_Pockets.push_back(bl); g_Pockets.push_back(br);
+            return;
+        }
+    }
+}
 
 static void QueueSample(float x, float y) {
     for (const auto& q : g_SampleQueue)
@@ -647,7 +799,8 @@ static bool IsWhiteRgb(uint32_t rgb) {
 }
 
 static void ProcessColours() {
-    if (!g_SmartColors.load() || g_Rec.empty()) return;
+    if ((!g_SmartColors.load() && !EffectsWanted()) || g_Rec.empty()) return;
+    if (g_PocketRgb.load()) LearnPockets();
     g_Chains.clear();
     g_RecChain.assign(g_Rec.size(), -1);
     // 1) connect the line segments into one chain per puck path (same colour, end meets next start)
@@ -704,17 +857,28 @@ static void ProcessColours() {
             chainDone[pr.chain] = 1;
             trkDone[pr.trk] = 1;
             TrackedPuck& t = g_Tracked[pr.trk];
+            t.vx = g_Chains[pr.chain].sx - t.x;
+            t.vy = g_Chains[pr.chain].sy - t.y;
             t.x = g_Chains[pr.chain].sx;
             t.y = g_Chains[pr.chain].sy;
             t.seen = g_FrameNo;
+            t.coreSeen = g_CoreFrame;
+            t.gone = false;
             g_Chains[pr.chain].cls = t.cls;
             if (t.cls == CLS_UNKNOWN || g_FrameNo - t.checked > 120) QueueSample(t.x, t.y);
         }
         for (size_t i = 0; i < g_Chains.size(); ++i) {
             if (g_Chains[i].cls != -1) continue;
             g_Chains[i].cls = CLS_UNKNOWN;
-            g_Tracked.push_back({g_Chains[i].sx, g_Chains[i].sy, CLS_UNKNOWN, g_FrameNo, 0u});
+            g_Tracked.push_back({g_Chains[i].sx, g_Chains[i].sy, 0.0f, 0.0f, CLS_UNKNOWN, g_FrameNo, 0u, g_CoreFrame, false});
             QueueSample(g_Chains[i].sx, g_Chains[i].sy);
+        }
+        // a puck that was moving and vanished -> it went into a pocket
+        for (auto& t : g_Tracked) {
+            if (!t.gone && t.cls != CLS_UNKNOWN && g_CoreFrame - t.coreSeen == 3) {
+                t.gone = true;
+                MaybePocket(t);
+            }
         }
         // forget pucks that have not been seen for a while
         for (size_t j = 0; j < g_Tracked.size();) {
@@ -722,6 +886,22 @@ static void ProcessColours() {
             else ++j;
         }
     }
+    // striker position + trail
+    for (const auto& c : g_Chains) {
+        if (c.cls != CLS_STRIKER) continue;
+        g_StrikerSeen = true;
+        g_StrikerX = c.sx;
+        g_StrikerY = c.sy;
+        g_StrikerFrame = g_FrameNo;
+        if (g_TrailRgb.load()) {
+            if (g_Trail.empty() || std::fabs(g_Trail.back().x - c.sx) + std::fabs(g_Trail.back().y - c.sy) > 3.0f) {
+                g_Trail.push_back({c.sx, c.sy, g_FrameNo});
+                if (g_Trail.size() > 160) g_Trail.erase(g_Trail.begin(), g_Trail.begin() + 40);
+            }
+        }
+        break;
+    }
+    if (!g_SmartColors.load()) return;
     // 4) recolour
     for (size_t i = 0; i < g_Rec.size(); ++i) {
         const int k = g_RecChain[i];
@@ -729,6 +909,132 @@ static void ProcessColours() {
         const uint32_t tint = TintForClass(g_Chains[k].cls);
         if (!tint) continue;
         g_Rec[i].col = (g_Rec[i].col & 0xFF000000u) | (tint & 0x00FFFFFFu);
+    }
+}
+
+// ---- skin pictures (sent from the menu, uploaded to OpenGL here on the render thread) ----
+struct SkinTex { std::vector<unsigned char> rgba; int w = 0, h = 0; GLuint tex = 0; bool dirty = false; };
+static SkinTex g_SkinTex[SKIN_COUNT];
+static std::mutex g_SkinMutex;
+
+static GLuint SkinTexture(int slot) {
+    if (slot < 0 || slot >= SKIN_COUNT) return 0;
+    std::lock_guard<std::mutex> lk(g_SkinMutex);
+    SkinTex& s = g_SkinTex[slot];
+    if (s.dirty && !s.rgba.empty() && s.w > 0 && s.h > 0) {
+        GLint prevTex = 0, prevAlign = 4, prevRow = 0, prevSkipPx = 0, prevSkipRows = 0, prevUnpackBuf = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlign);
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRow);
+        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevSkipPx);
+        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevSkipRows);
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuf);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        if (!s.tex) glGenTextures(1, &s.tex);
+        glBindTexture(GL_TEXTURE_2D, s.tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s.w, s.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, s.rgba.data());
+        glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prevUnpackBuf);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlign);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRow);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevSkipPx);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, prevSkipRows);
+        s.dirty = false;
+    }
+    return s.tex;
+}
+
+// Striker skin, puck skins, striker trail and pocket sparks, drawn on top of the game.
+static void DrawEffects() {
+    ImDrawList* d = FgDraw();
+    if (!d || g_ScreenWidth <= 0) return;
+    const float W = (float)g_ScreenWidth;
+    const float sc = W / 1080.0f;
+    const float dt = std::min(0.05f, ImGui::GetIO().DeltaTime);
+    const float strikerR = 0.040f * W * ((float)g_StrikerSize.load() / 100.0f);
+
+    // trail behind the striker
+    const uint32_t trail = (uint32_t)g_TrailRgb.load();
+    if (trail && !g_Trail.empty()) {
+        const float life = 8.0f + (float)g_TrailLen.load() * 7.0f;
+        size_t drop = 0;
+        while (drop < g_Trail.size() && (float)(g_FrameNo - g_Trail[drop].born) > life) ++drop;
+        if (drop) g_Trail.erase(g_Trail.begin(), g_Trail.begin() + drop);
+        const int cr = (trail >> 16) & 0xFF, cg = (trail >> 8) & 0xFF, cb = trail & 0xFF;
+        for (int i = (int)g_Trail.size() - 1; i >= 0; --i) {
+            const float age = (float)(g_FrameNo - g_Trail[i].born) / life;
+            if (age >= 1.0f) continue;
+            const float a = 1.0f - age;
+            const float rad = strikerR * 0.75f * a + 2.0f * sc;
+            const ImU32 col = IM_COL32(cr, cg, cb, (int)(170.0f * a));
+            d->AddCircleFilled(ImVec2(g_Trail[i].x, g_Trail[i].y), rad, col, 12);
+            if (i > 0) {                       // fill the gap to the next older point
+                const float dx = g_Trail[i - 1].x - g_Trail[i].x, dy = g_Trail[i - 1].y - g_Trail[i].y;
+                const float dist = std::sqrt(dx * dx + dy * dy);
+                int steps = (int)(dist / std::max(2.0f, rad * 0.8f));
+                if (steps > 6) steps = 6;
+                for (int k = 1; k < steps; ++k) {
+                    const float f = (float)k / (float)steps;
+                    d->AddCircleFilled(ImVec2(g_Trail[i].x + dx * f, g_Trail[i].y + dy * f), rad, col, 12);
+                }
+            }
+        }
+    } else if (!trail) {
+        g_Trail.clear();
+    }
+
+    // striker skin
+    const int ss = g_SkinStriker.load();
+    if (ss > 0 && g_StrikerSeen && g_FrameNo - g_StrikerFrame <= 3) {
+        if (GLuint tex = SkinTexture(ss - 1)) {
+            d->AddImage((ImTextureID)(intptr_t)tex, ImVec2(g_StrikerX - strikerR, g_StrikerY - strikerR),
+                        ImVec2(g_StrikerX + strikerR, g_StrikerY + strikerR));
+        }
+    }
+
+    // skins on MY pucks only
+    const int ps = g_SkinPuck.load();
+    if (ps > 0) {
+        if (GLuint tex = SkinTexture(9 + ps - 1)) {
+            const int myCls = g_MySide.load() == 1 ? CLS_BLACK : CLS_WHITE;
+            const float pr = 0.034f * W * ((float)g_PuckSize.load() / 100.0f);
+            for (const auto& t : g_Tracked) {
+                if (t.cls != myCls || t.gone || g_FrameNo - t.seen > 3) continue;
+                d->AddImage((ImTextureID)(intptr_t)tex, ImVec2(t.x - pr, t.y - pr), ImVec2(t.x + pr, t.y + pr));
+            }
+        }
+    }
+
+    // pocket sparks
+    const uint32_t pk = (uint32_t)g_PocketRgb.load();
+    if (!pk) {
+        g_Sparks.clear();
+    } else {
+        const int pr = (pk >> 16) & 0xFF, pg = (pk >> 8) & 0xFF, pb = pk & 0xFF;
+        for (size_t i = 0; i < g_Sparks.size();) {
+            Spark& s = g_Sparks[i];
+            s.life += dt;
+            if (s.life >= s.maxLife) { g_Sparks.erase(g_Sparks.begin() + i); continue; }
+            const float k = s.life / s.maxLife;
+            if (s.type == 0) {
+                s.x += s.vx * dt;
+                s.y += s.vy * dt;
+                s.vx *= 0.96f;
+                s.vy *= 0.96f;
+                d->AddCircleFilled(ImVec2(s.x, s.y), s.r * (1.0f - 0.6f * k), IM_COL32(pr, pg, pb, (int)(255.0f * (1.0f - k))), 8);
+            } else {
+                d->AddCircle(ImVec2(s.x, s.y), s.r + k * 40.0f * sc, IM_COL32(pr, pg, pb, (int)(220.0f * (1.0f - k))), 24, 3.0f * sc);
+            }
+            ++i;
+        }
     }
 }
 
@@ -760,6 +1066,7 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
                     bool replayOnly = MOD_CORE_FRAME_SKIP && refresh > 1 && !g_Rec.empty() && !touching &&
                                       (g_FrameNo % (unsigned)refresh) != 0;
                     if (!replayOnly) {
+                        ++g_CoreFrame;
                         g_Rec.clear();
                         g_Recording = true;
                         g_Core.onFrame((float)g_ScreenWidth, (float)g_ScreenHeight);
@@ -774,6 +1081,7 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
                     }
                     ReplayRecorded();
                 }
+                DrawEffects();
                 g_FgDraw = nullptr;
 
                 ImGui::Render();
@@ -825,13 +1133,47 @@ static jboolean JniIsKeyAuthenticated(JNIEnv*, jobject) {
     return (EnsureCoreBootstrapped() && g_Core.isKeyAuthenticated && g_Core.isKeyAuthenticated()) ? JNI_TRUE : JNI_FALSE;
 }
 static jboolean JniIsLoginEnabled(JNIEnv*, jobject) {
-    return MOD_LOGIN_ENABLED ? JNI_TRUE : JNI_FALSE;
+    if (!MOD_LOGIN_ENABLED) {
+        if (EnsureCoreBootstrapped() && g_Core.isKeyAuthenticated && !g_Core.isKeyAuthenticated()) {
+            return JNI_TRUE;
+        }
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
 }
 static void JniSetFreeMode(JNIEnv*, jobject, jboolean freeMode) {
     if (EnsureCoreBootstrapped() && g_Core.setFreeMode) {
         g_Core.setFreeMode(freeMode ? 1 : 0);
     }
 }
+static jbyteArray JniGetSkinPng(JNIEnv* env, jobject, jint slot) {
+    if (slot < 0 || slot >= SKIN_COUNT) return nullptr;
+    const jsize n = (jsize)SKIN_PNGS[slot].size;
+    jbyteArray arr = env->NewByteArray(n);
+    if (arr) env->SetByteArrayRegion(arr, 0, n, reinterpret_cast<const jbyte*>(SKIN_PNGS[slot].data));
+    return arr;
+}
+
+static void JniSetSkinPixels(JNIEnv* env, jobject, jint slot, jint w, jint h, jintArray px) {
+    if (slot < 0 || slot >= SKIN_COUNT || w <= 0 || h <= 0 || w > 1024 || h > 1024 || !px) return;
+    if (env->GetArrayLength(px) < w * h) return;
+    std::vector<jint> tmp((size_t)w * (size_t)h);
+    env->GetIntArrayRegion(px, 0, w * h, tmp.data());
+    std::lock_guard<std::mutex> lk(g_SkinMutex);
+    SkinTex& s = g_SkinTex[slot];
+    s.w = w;
+    s.h = h;
+    s.rgba.resize((size_t)w * (size_t)h * 4);
+    for (size_t i = 0; i < tmp.size(); ++i) {
+        const uint32_t c = (uint32_t)tmp[i];
+        s.rgba[i * 4 + 0] = (unsigned char)((c >> 16) & 0xFF);
+        s.rgba[i * 4 + 1] = (unsigned char)((c >> 8) & 0xFF);
+        s.rgba[i * 4 + 2] = (unsigned char)(c & 0xFF);
+        s.rgba[i * 4 + 3] = (unsigned char)((c >> 24) & 0xFF);
+    }
+    s.dirty = true;
+}
+
 static jobject JniGetMazLoader(JNIEnv* env, jobject) {
     return MazKeyLoaderRef(env);
 }
@@ -897,7 +1239,7 @@ static jobjectArray JniGetFeatureList(JNIEnv* env, jobject context) {
         OBFUSCATE("TabAdd_31_ColorGrid_My Pucks Colour_Select colour,White,Black,Yellow,Red,Cyan,Green,Blue,Orange,Pink,Purple_2_#FFFFFF,#9A9A9A,#FFD400,#FF2222,#00E5FF,#22DD55,#2F6BFF,#FF8A00,#FF5FB5,#A24BFF"),
         OBFUSCATE("TabAdd_32_ColorGrid_Opponent Pucks Colour_Select colour,White,Black,Yellow,Red,Cyan,Green,Blue,Orange,Pink,Purple_3_#FFFFFF,#9A9A9A,#FFD400,#FF2222,#00E5FF,#22DD55,#2F6BFF,#FF8A00,#FF5FB5,#A24BFF"),
         OBFUSCATE("TabAdd_33_ColorGrid_Queen Colour_Select colour,White,Black,Yellow,Red,Cyan,Green,Blue,Orange,Pink,Purple_4_#FFFFFF,#9A9A9A,#FFD400,#FF2222,#00E5FF,#22DD55,#2F6BFF,#FF8A00,#FF5FB5,#A24BFF"),
-        OBFUSCATE("TabAdd_34_SeekBar_Prediction Refresh_1_4_1"),
+        OBFUSCATE("TabAdd_34_SeekBar_Prediction Refresh_1_4_2"),
         OBFUSCATE("Tab_Play"),
         OBFUSCATE("TabAdd_True_5_Toggle_Auto Aim Target"),
         OBFUSCATE("TabAdd_13_NativeSpinner_Autoplay_Off,V1 | Fast,V2 | Natural,V3 | 360 Scan"),
@@ -917,6 +1259,15 @@ static jobjectArray JniGetFeatureList(JNIEnv* env, jobject context) {
         OBFUSCATE("TabAdd_24_Status_Status"),
         OBFUSCATE("TabAdd_RichTextView_One shot may use one ticket."),
         OBFUSCATE("TabAdd_True_11_Toggle_No Ads"),
+        OBFUSCATE("Tab_Skins"),
+        OBFUSCATE("TabAdd_36_SkinPick_Striker Skin_0_9"),
+        OBFUSCATE("TabAdd_42_SeekBar_Striker Size_50_150_100"),
+        OBFUSCATE("TabAdd_37_SkinPick_My Pucks_9_4"),
+        OBFUSCATE("TabAdd_43_SeekBar_Puck Size_50_150_100"),
+        OBFUSCATE("TabAdd_38_TrailColor_Striker Trail"),
+        OBFUSCATE("TabAdd_39_SeekBar_Trail Length_1_10_5"),
+        OBFUSCATE("TabAdd_40_TrailColor_Pocket Sparks"),
+        OBFUSCATE("TabAdd_41_SeekBar_Pocket Effect_1_10_5"),
     };
     const int total = (int)(sizeof(features) / sizeof(features[0]));
     jobjectArray ret = env->NewObjectArray(total, env->FindClass(OBFUSCATE("java/lang/String")), env->NewStringUTF(""));
@@ -1001,6 +1352,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
             {OBFUSCATE("isLoginEnabled"),     OBFUSCATE("()Z"),                          reinterpret_cast<void*>(JniIsLoginEnabled)},
             {OBFUSCATE("getExpiryDate"),      OBFUSCATE("()Ljava/lang/String;"),         reinterpret_cast<void*>(JniGetExpiryDate)},
             {OBFUSCATE("getMazLoader"),       OBFUSCATE("()Ljava/lang/ClassLoader;"),    reinterpret_cast<void*>(JniGetMazLoader)},
+            {OBFUSCATE("getSkinPng"),         OBFUSCATE("(I)[B"),                        reinterpret_cast<void*>(JniGetSkinPng)},
+            {OBFUSCATE("setSkinPixels"),      OBFUSCATE("(III[I)V"),                     reinterpret_cast<void*>(JniSetSkinPixels)},
             {OBFUSCATE("getModStatus"),       OBFUSCATE("()Ljava/lang/String;"),         reinterpret_cast<void*>(JniGetModStatus)},
             {OBFUSCATE("getModCredit"),       OBFUSCATE("()Ljava/lang/String;"),         reinterpret_cast<void*>(JniGetModCredit)},
             {OBFUSCATE("getModName"),         OBFUSCATE("()Ljava/lang/String;"),         reinterpret_cast<void*>(JniGetModName)},
