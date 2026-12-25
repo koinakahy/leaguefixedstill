@@ -208,10 +208,6 @@ public class Menu extends Service {
     // ClassLoader that holds the MAZ key system (null when it is in the app dex or not loaded)
     native ClassLoader getMazLoader();
 
-    // skin pictures live in the native code; the menu decodes them and sends the pixels back for OpenGL
-    native byte[] getSkinPng(int slot);
-    native void setSkinPixels(int slot, int w, int h, int[] argb);
-
     native String getModStatus();
 
     native String getModCredit();
@@ -314,7 +310,6 @@ public class Menu extends Service {
 
         // Hide the menu until the key system accepts a key; keep the key system's own capsule hidden
         EvIcons.sSkipRoot = rootFrame;
-        new Thread(new Runnable() { public void run() { ensureSkinsLoaded(); } }).start();
         EvIcons.startKeyChipHider();
         keyGateOpen = computeKeyGate();
         if (rootFrame != null && !keyGateOpen) rootFrame.setVisibility(View.INVISIBLE);
@@ -1308,10 +1303,6 @@ public class Menu extends Service {
                     linearLayout.addView(nsView);
                     break;
                 }
-                case "SkinPick":
-                    linearLayout.addView(SkinPick(featNum, strSplit[1],
-                            Integer.parseInt(strSplit[2]), Integer.parseInt(strSplit[3])));
-                    break;
                 case "TrailColor":
                     linearLayout.addView(TrailColor(featNum, strSplit[1]));
                     break;
@@ -1795,27 +1786,6 @@ public class Menu extends Service {
     // Generic presentation only: IDs, prices and match decisions come from JNI.
     // Item zero is the unselected placeholder; buttons preserve native indices.
     // ------------------------------------------------------------------ skins & effects UI
-    private final Bitmap[] skinThumbs = new Bitmap[13];
-    private boolean skinsLoaded = false;
-
-    private synchronized void ensureSkinsLoaded() {
-        if (skinsLoaded) return;
-        for (int i = 0; i < skinThumbs.length; ++i) {
-            try {
-                byte[] png = getSkinPng(i);
-                if (png == null) continue;
-                Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
-                if (bmp == null) continue;
-                skinThumbs[i] = bmp;
-                int w = bmp.getWidth(), h = bmp.getHeight();
-                int[] px = new int[w * h];
-                bmp.getPixels(px, 0, w, 0, 0, w, h);
-                setSkinPixels(i, w, h, px);
-            } catch (Throwable ignored) { }
-        }
-        skinsLoaded = true;
-    }
-
     private Button smallButton(String text, int fill, int textColor) {
         Button b = new Button(this);
         b.setText(text);
@@ -1827,112 +1797,6 @@ public class Menu extends Service {
         b.setMinimumHeight(dp(34));
         b.setBackground(EvIcons.cardBackground(this, fill, EvIcons.BORDER_GOLD, 8f, 1));
         return b;
-    }
-
-    private View SkinPick(final int featNum, final String featName, final int slotBase, final int count) {
-        final LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        EvIcons.styleFeatureCard(this, card, 56);
-        final ImageView preview = new ImageView(this);
-        preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        card.addView(preview, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        final TextView label = new TextView(this);
-        label.setTextColor(EvIcons.TEXT_WHITE);
-        label.setTextSize(12.0f);
-        label.setPadding(dp(10), 0, dp(6), 0);
-        LinearLayout.LayoutParams lpl = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
-        card.addView(label, lpl);
-        final Button select = smallButton("Select", EvIcons.GOLD, EvIcons.TEXT_WHITE);
-        card.addView(select, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
-        final int[] current = {Math.max(0, Math.min(count, Preferences.loadPrefInt(featName, featNum)))};
-        final Runnable refresh = new Runnable() {
-            @Override public void run() {
-                label.setText(featName + (current[0] == 0 ? "\nNone" : "\nSkin " + current[0]));
-                Bitmap b = current[0] > 0 ? skinThumbs[slotBase + current[0] - 1] : null;
-                preview.setImageBitmap(b);
-                preview.setBackground(b == null
-                        ? EvIcons.cardBackground(Menu.this, 0x22000000, 0x55FFFFFF, 20f, 1) : null);
-            }
-        };
-        refresh.run();
-        select.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                showSkinPopup(card, featName, featNum, featName, slotBase, count, current, refresh);
-            }
-        });
-        return card;
-    }
-
-    private void showSkinPopup(View anchor, String title, final int featNum, final String featName,
-                               final int slotBase, int count, final int[] current, final Runnable onPicked) {
-        ensureSkinsLoaded();
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setPadding(dp(12), dp(10), dp(12), dp(12));
-        box.setBackground(EvIcons.cardBackground(this, 0xFF160604, EvIcons.GOLD, 12f, 2));
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextColor(EvIcons.GOLD);
-        t.setTextSize(14.0f);
-        t.setTypeface(null, android.graphics.Typeface.BOLD);
-        t.setPadding(0, 0, 0, dp(8));
-        box.addView(t);
-        final PopupWindow[] pw = new PopupWindow[1];
-        LinearLayout row = null;
-        for (int i = 0; i < count; ++i) {
-            if (i % 3 == 0) {
-                row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER);
-                box.addView(row);
-            }
-            final int idx = i + 1;
-            ImageView iv = new ImageView(this);
-            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            iv.setImageBitmap(skinThumbs[slotBase + i]);
-            boolean sel = current[0] == idx;
-            iv.setPadding(dp(3), dp(3), dp(3), dp(3));
-            iv.setBackground(EvIcons.cardBackground(this, 0x00000000, sel ? EvIcons.GOLD_BRIGHT : 0x33FFFFFF, 40f, sel ? 3 : 1));
-            iv.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    current[0] = idx;
-                    Preferences.changeFeatureInt(featName, featNum, idx);
-                    onPicked.run();
-                    if (pw[0] != null) pw[0].dismiss();
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(72), dp(72));
-            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
-            row.addView(iv, lp);
-        }
-        LinearLayout bottom = new LinearLayout(this);
-        bottom.setOrientation(LinearLayout.HORIZONTAL);
-        bottom.setGravity(Gravity.CENTER);
-        bottom.setPadding(0, dp(8), 0, 0);
-        Button none = smallButton("None (remove)", 0xFF3A0F0A, EvIcons.TEXT_WHITE);
-        none.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                current[0] = 0;
-                Preferences.changeFeatureInt(featName, featNum, 0);
-                onPicked.run();
-                if (pw[0] != null) pw[0].dismiss();
-            }
-        });
-        Button close = smallButton("Close", 0xFF2A2A2A, EvIcons.TEXT_MUTED);
-        close.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { if (pw[0] != null) pw[0].dismiss(); }
-        });
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
-        blp.setMargins(dp(4), 0, dp(4), 0);
-        bottom.addView(none, blp);
-        bottom.addView(close, blp);
-        box.addView(bottom);
-        pw[0] = new PopupWindow(box, dp(272), WRAP_CONTENT, false);
-        pw[0].setBackgroundDrawable(new ColorDrawable(0));
-        pw[0].setOutsideTouchable(true);
-        pw[0].showAtLocation(anchor, Gravity.CENTER, 0, 0);
     }
 
     private static final int[] TRAIL_PRESETS = {0x00E5FF, 0xFF2BD6, 0xFFD400, 0x22DD55, 0xFF2A2A};
