@@ -24,6 +24,8 @@
 #include "Menu.h"
 #include "MazKeyLoader.h"
 #include "FxThumbs.h"
+#include "FxSprites.h"
+#include "ImGui/stb_image.h"
 
 #include "ImGui/imgui.h"
 #include "ImGui/backends/imgui_impl_android.h"
@@ -693,9 +695,10 @@ static void SpawnStyleParticles(int style, float x, float y, float dx, float dy)
 }
 
 static void SpawnPocketFx(float x, float y, int style) {
+    x += 0.012f * (float)g_ScreenWidth; y -= 0.012f * (float)g_ScreenWidth;   // slightly up and right
     const float sc = (float)g_ScreenWidth / 1080.0f;
     const int lvl = g_PocketLevel.load();
-    if (g_PocketFx.size() < 8) g_PocketFx.push_back({x, y, 0.0f, style});
+    if (g_PocketFx.size() < 24) g_PocketFx.push_back({x, y, 0.0f, style});
     int n = 0;
     uint32_t rgb = Pack(255, 232, 74);
     float spd = 1.0f;
@@ -715,6 +718,7 @@ static void MaybePocket(const TrackedPuck& t) {
     if (!g_PocketRgb.load() && !pstyle) return;
     const float W = (float)g_ScreenWidth;
     const float speed = std::sqrt(t.vx * t.vx + t.vy * t.vy);
+    (void)speed;
     if (!g_Pockets.empty()) {
         int best = -1;
         float bestD = (0.22f * W) * (0.22f * W);
@@ -910,7 +914,7 @@ static void ProcessColours() {
         }
         // a puck that was moving and vanished -> it went into a pocket
         for (auto& t : g_Tracked) {
-            if (!t.gone && t.cls != CLS_UNKNOWN && g_CoreFrame - t.coreSeen == 3) {
+            if (!t.gone && g_CoreFrame - t.coreSeen >= 3 && g_CoreFrame - t.coreSeen <= 14) {
                 t.gone = true;
                 MaybePocket(t);
             }
@@ -1162,6 +1166,93 @@ static void DrawPocketFx(ImDrawList* d, const PocketFx& f, float pr, float sc, f
     (void)tNow;
 }
 
+
+// ---- sprites cut from the videos: Royal Blaze trail + Core power ring (only on my turn) ----
+static GLuint g_RingTex = 0, g_TrailTex = 0;
+static bool g_SpriteTried = false;
+static int B64Val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+static GLuint MakeTex(const char* b64) {
+    std::vector<unsigned char> raw;
+    int acc = 0, bits = 0;
+    for (const char* p = b64; *p; ++p) {
+        const int v = B64Val(*p);
+        if (v < 0) continue;
+        acc = (acc << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; raw.push_back((unsigned char)((acc >> bits) & 0xFF)); }
+    }
+    int w = 0, h = 0, ch = 0;
+    unsigned char* px = stbi_load_from_memory(raw.data(), (int)raw.size(), &w, &h, &ch, 4);
+    if (!px) return 0;
+    GLint prevTex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    stbi_image_free(px);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+    return tex;
+}
+static void DrawSprites(ImDrawList* d, float R, float tNow) {
+    if (!g_SpriteTried) {
+        g_SpriteTried = true;
+        g_RingTex = MakeTex(FX_RING_B64);
+        g_TrailTex = MakeTex(FX_TRAIL_B64);
+    }
+    // my turn = the core is drawing the striker right now (aim lines) or it was moving a moment ago
+    static float lastX = 0, lastY = 0, dirX = 0, dirY = 1.0f;
+    static unsigned moveUntil = 0;
+    const bool mine = g_StrikerSeen && (g_FrameNo - g_StrikerFrame) <= 4;
+    if (mine) {
+        const float dx = g_StrikerX - lastX, dy = g_StrikerY - lastY;
+        const float l = std::sqrt(dx * dx + dy * dy);
+        if (l > 2.0f && lastX > 0.0f) { dirX = dx / l; dirY = dy / l; moveUntil = g_FrameNo + 90; }
+        lastX = g_StrikerX; lastY = g_StrikerY;
+    }
+    if (!mine && g_FrameNo > moveUntil) return;
+    const float cx = mine ? g_StrikerX : lastX, cy = mine ? g_StrikerY : lastY;
+    if (cx <= 0.0f) return;
+    // trail: right edge of the sprite sits just inside the striker's back edge
+    if (g_TrailTex) {
+        const int f = ((int)(tNow * 24.0f)) % 22;
+        const float u0 = (float)(f % 4) / 4.0f, v0 = (float)(f / 4) / 6.0f;
+        const float u1 = u0 + 0.25f, v1 = v0 + 1.0f / 6.0f;
+        const float Lw = 8.15f * R, Hh = 2.58f * R;
+        const float rx = -dirX, ry = -dirY;            // points backwards
+        // sprite local axes: +x = towards the striker (forward), +y = down in the sprite
+        const float fx = dirX, fy = dirY, sx = -dirY, sy = dirX;
+        const float edge = -0.92f * R;                  // right edge position along forward axis
+        auto P = [&](float lx, float ly) {
+            const float a = edge + lx, b = ly;
+            return ImVec2(cx + fx * a + sx * b, cy + fy * a + sy * b);
+        };
+        const float top = -Hh * 0.48f, bot = Hh * 0.52f;
+        d->AddImageQuad((ImTextureID)(intptr_t)g_TrailTex, P(-Lw, top), P(0, top), P(0, bot), P(-Lw, bot),
+                        ImVec2(u0, v0), ImVec2(u1, v0), ImVec2(u1, v1), ImVec2(u0, v1), IM_COL32(255, 255, 255, mine ? 255 : 190));
+        (void)rx; (void)ry;
+    }
+    // power ring revolving around the striker
+    if (g_RingTex && mine) {
+        const int f = ((int)(tNow * 24.0f)) % 24;
+        const float u0 = (float)(f % 6) / 6.0f, v0 = (float)(f / 6) / 4.0f;
+        const float h = R * 1.45f;
+        d->AddImage((ImTextureID)(intptr_t)g_RingTex, ImVec2(cx - h, cy - h), ImVec2(cx + h, cy + h),
+                    ImVec2(u0, v0), ImVec2(u0 + 1.0f / 6.0f, v0 + 0.25f));
+    }
+}
+
 // Striker trail (custom ribbon or one of the 3 styles) and pocket effects, drawn on top of the game.
 static void DrawEffects() {
     ImDrawList* d = FgDraw();
@@ -1172,6 +1263,7 @@ static void DrawEffects() {
     const float tNow = (float)ImGui::GetTime();
     const float strikerR = 0.040f * W;
     const int style = g_TrailStyle.load();
+    DrawSprites(d, strikerR, tNow);
 
     // ---- striker trail ----
     const uint32_t trail = (uint32_t)g_TrailRgb.load();

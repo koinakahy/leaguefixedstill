@@ -23,6 +23,7 @@ LOCAL_C_INCLUDES += $(MAIN_LOCAL_PATH)
 LOCAL_SHARED_LIBRARIES := HwMods
 
 LOCAL_SRC_FILES := Main.cpp \
+	SpriteDecode.cpp \
 	MazKeyLoader.cpp \
 	And64InlineHook/And64InlineHook.cpp \
 	ImGui/imgui.cpp \
