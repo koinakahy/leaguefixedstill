@@ -1845,7 +1845,7 @@ public class Menu extends Service {
         refresh.run();
         select.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                showEffectPopup(card, featName, featNum, slotBase, names, current, refresh);
+                showEffectPopup(card, featName, featNum, featName, slotBase, names, current, refresh);
             }
         });
         return card;
