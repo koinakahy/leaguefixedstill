@@ -1,0 +1,6 @@
+include ':app'
+// Owner workspace builds the private AAR; exported source uses only app/libs.
+if (file('private/runtime-client/build.gradle').exists()) {
+    include ':runtime-client'
+    project(':runtime-client').projectDir = file('private/runtime-client')
+}

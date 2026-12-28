@@ -1,0 +1,2 @@
+org.gradle.jvmargs=-Xmx400m -XX:MaxMetaspaceSize=160m -XX:+UseSerialGC
+org.gradle.workers.max=1
